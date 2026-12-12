@@ -1,27 +1,15 @@
-name: Build Android APK from ZIP
+name: Build Android APK from AI Studio ZIP
 
 on:
   workflow_dispatch:
     inputs:
       zip_file:
-        description: "Đường dẫn file .zip trong repository (để trống = tự tìm ZIP duy nhất)"
+        description: "Đường dẫn ZIP trong repository; để trống nếu chỉ có một ZIP"
         required: false
         type: string
-      java_version:
-        description: "JDK dùng để build"
-        required: true
-        default: "17"
-        type: choice
-        options:
-          - "17"
-          - "21"
-      run_tests:
-        description: "Chạy unit tests trước khi build"
-        required: true
-        default: false
-        type: boolean
   push:
     paths:
+      - "*.zip"
       - "**/*.zip"
 
 permissions:
@@ -33,49 +21,255 @@ concurrency:
 
 jobs:
   build:
-    name: Extract, validate and build APK
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    name: Validate and build Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
 
-      - name: Set up Java
-        uses: actions/setup-java@v5
+      - name: Find and safely extract source ZIP
+        id: source
+        shell: bash
+        env:
+          ZIP_FILE_INPUT: ${{ inputs.zip_file }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          import os
+          import shutil
+          import stat
+          import subprocess
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          requested = os.environ.get("ZIP_FILE_INPUT", "").strip()
+          archive = None
+
+          if requested:
+              candidate = (workspace / requested).resolve()
+              if workspace not in candidate.parents or not candidate.is_file():
+                  raise SystemExit(f"ZIP_FILE không hợp lệ hoặc nằm ngoài repository: {requested}")
+              if candidate.suffix.lower() != ".zip":
+                  raise SystemExit("ZIP_FILE phải có đuôi .zip.")
+              archive = candidate
+          elif os.environ.get("EVENT_NAME") == "push":
+              changed = subprocess.run(
+                  ["git", "diff-tree", "--no-commit-id", "--name-only", "-r",
+                   os.environ["GITHUB_SHA"]],
+                  check=True, capture_output=True, text=True
+              ).stdout.splitlines()
+              changed_zips = [
+                  (workspace / name).resolve()
+                  for name in changed
+                  if name.lower().endswith(".zip")
+                  and (workspace / name).resolve().is_file()
+              ]
+              if len(changed_zips) == 1:
+                  archive = changed_zips[0]
+
+          if archive is None:
+              candidates = [
+                  item for item in workspace.rglob("*")
+                  if item.is_file()
+                  and item.suffix.lower() == ".zip"
+                  and ".git" not in item.parts
+                  and "_zip_source" not in item.parts
+                  and "project" not in item.parts
+              ]
+              if len(candidates) != 1:
+                  print("Không thể tự chọn ZIP. Hãy nhập zip_file khi chạy thủ công.")
+                  print("Các ZIP hiện có:")
+                  for item in candidates:
+                      print(" -", item.relative_to(workspace))
+                  raise SystemExit(1)
+              archive = candidates[0]
+
+          destination = workspace / "_zip_source"
+          project = workspace / "project"
+          shutil.rmtree(destination, ignore_errors=True)
+          shutil.rmtree(project, ignore_errors=True)
+          destination.mkdir(parents=True)
+
+          with zipfile.ZipFile(archive) as zf:
+              corrupt = zf.testzip()
+              if corrupt:
+                  raise SystemExit(f"ZIP hỏng CRC tại entry: {corrupt}")
+              for info in zf.infolist():
+                  raw_name = info.filename.replace("\\", "/")
+                  member = PurePosixPath(raw_name)
+                  if member.is_absolute() or ".." in member.parts:
+                      raise SystemExit(f"Entry ZIP không an toàn: {raw_name}")
+                  target = (destination / Path(*member.parts)).resolve()
+                  if destination.resolve() not in target.parents and target != destination.resolve():
+                      raise SystemExit(f"Entry ZIP thoát khỏi thư mục giải nén: {raw_name}")
+                  if info.is_dir():
+                      target.mkdir(parents=True, exist_ok=True)
+                      continue
+                  if stat.S_ISLNK(info.external_attr >> 16):
+                      raise SystemExit(f"Không hỗ trợ symlink trong ZIP: {raw_name}")
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with zf.open(info) as source, target.open("wb") as output:
+                      shutil.copyfileobj(source, output)
+
+          roots = []
+          for current, dirs, files in os.walk(destination):
+              dirs[:] = [d for d in dirs if d not in {".git", ".gradle", "build", ".idea"}]
+              if "settings.gradle" in files or "settings.gradle.kts" in files:
+                  roots.append(Path(current))
+
+          if not roots:
+              raise SystemExit("ZIP không chứa dự án Gradle (thiếu settings.gradle[.kts]).")
+
+          project_root = min(
+              roots,
+              key=lambda path: (len(path.relative_to(destination).parts), len(str(path)))
+          )
+          shutil.copytree(
+              project_root,
+              project,
+              ignore=shutil.ignore_patterns(".git", ".gradle", "build", ".idea")
+          )
+
+          print(f"ZIP nguồn: {archive.relative_to(workspace)}")
+          print(f"Thư mục dự án: {project.relative_to(workspace)}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"project_dir={project}\n")
+          PY
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: ${{ inputs.java_version || '17' }}
+          java-version: "17"
+          cache: gradle
 
-      # Không dùng android-actions/setup-android ở đây: action mặc định cài
-      # package "tools" đã bị Android SDK loại bỏ, gây fail trước khi chạy Gradle.
-      - name: Install required Android SDK packages
+      - name: Validate project and detect Android SDK platform
+        id: project
+        working-directory: project
         shell: bash
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          root = Path.cwd()
+          required = [
+              root / "settings.gradle",
+              root / "settings.gradle.kts",
+          ]
+          if not any(path.is_file() for path in required):
+              raise SystemExit("Thiếu settings.gradle hoặc settings.gradle.kts.")
+          if not any((root / name).is_file() for name in ("build.gradle", "build.gradle.kts")):
+              raise SystemExit("Thiếu build.gradle hoặc build.gradle.kts ở thư mục gốc.")
+          if not (root / "gradlew").is_file():
+              raise SystemExit("ZIP thiếu gradlew; không tự tạo wrapper vì phải giữ đúng phiên bản dự án.")
+          if not (root / "gradle/wrapper/gradle-wrapper.jar").is_file():
+              raise SystemExit("ZIP thiếu gradle/wrapper/gradle-wrapper.jar.")
+          if not (root / "gradle/wrapper/gradle-wrapper.properties").is_file():
+              raise SystemExit("ZIP thiếu gradle/wrapper/gradle-wrapper.properties.")
+
+          module_file = root / "app/build.gradle.kts"
+          if not module_file.is_file():
+              module_file = root / "app/build.gradle"
+          if not module_file.is_file() or not (root / "app/src/main/AndroidManifest.xml").is_file():
+              raise SystemExit("Không tìm thấy Android application module app/ hoặc AndroidManifest.xml.")
+
+          gradle_text = "\n".join(
+              path.read_text(encoding="utf-8", errors="ignore")
+              for path in root.rglob("*")
+              if path.is_file()
+              and path.name in {"build.gradle", "build.gradle.kts"}
+              and ".gradle" not in path.parts
+              and "build" not in path.parts
+          )
+
+          modern = re.search(
+              r"release\s*\(\s*(\d+)\s*\)\s*\{[^}]*?minorApiLevel\s*=\s*(\d+)",
+              gradle_text, re.S
+          )
+          if modern:
+              major, minor = map(int, modern.groups())
+              platform_id = f"android-{major}.{minor}" if minor else f"android-{major}"
+          else:
+              legacy = re.search(
+                  r"\bcompileSdk(?:Version)?\s*(?:=\s*)?(?:\(\s*)?(\d+)",
+                  gradle_text
+              )
+              if not legacy:
+                  raise SystemExit("Không đọc được compileSdk từ build.gradle(.kts); dừng để tránh cài sai SDK.")
+              platform_id = f"android-{int(legacy.group(1))}"
+
+          wrapper_path = root / "gradle/wrapper/gradle-wrapper.properties"
+          wrapper = wrapper_path.read_text(encoding="utf-8", errors="ignore")
+          match = re.search(r"distributionUrl=.*gradle-([0-9][^\\/-]+)-(?:bin|all)\.zip", wrapper)
+          if not match:
+              raise SystemExit("Không xác định được phiên bản Gradle từ Gradle Wrapper.")
+
+          (root / "gradlew").chmod(0o755)
+          if "networkTimeout=" in wrapper:
+              wrapper = re.sub(r"^networkTimeout=.*$", "networkTimeout=60000", wrapper, flags=re.M)
+          else:
+              wrapper += "\nnetworkTimeout=60000\n"
+          wrapper_path.write_text(wrapper, encoding="utf-8")
+
+          print(f"Android SDK platform required: {platform_id}")
+          print(f"Gradle Wrapper version: {match.group(1)}")
+          print(f"Android module: {module_file.relative_to(root)}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"platform_package=platforms;{platform_id}\n")
+              output.write(f"gradle_version={match.group(1)}\n")
+          PY
+
+      - name: Install exact Android SDK packages
+        shell: bash
+        env:
+          PLATFORM_PACKAGE: ${{ steps.project.outputs.platform_package }}
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+
+          if [[ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          fi
           if [[ -z "$SDKMANAGER" ]]; then
-            echo "::error::Không tìm thấy sdkmanager trong Android SDK tại $SDK_ROOT"
+            echo "::error::Runner không có Android cmdline-tools/sdkmanager tại $SDK_ROOT"
             exit 1
           fi
-          echo "Using sdkmanager: $SDKMANAGER"
-          # sdkmanager may close stdin after the last license; capture its status
-          # without treating the "yes" process' expected SIGPIPE as a failure.
+          echo "sdkmanager=$SDKMANAGER"
+
           set +o pipefail
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses
           LICENSE_STATUS=${PIPESTATUS[1]}
           set -o pipefail
           if [[ "$LICENSE_STATUS" -ne 0 ]]; then
-            echo "::error::Không chấp nhận/cài được Android SDK licenses."
+            echo "::error::Không chấp nhận được Android SDK licenses."
             exit "$LICENSE_STATUS"
           fi
-          # Source AI Studio này khai báo compileSdk 36, minorApiLevel 1.
+
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list > "$RUNNER_TEMP/sdkmanager-list.txt"
+          if ! grep -Fq "$PLATFORM_PACKAGE" "$RUNNER_TEMP/sdkmanager-list.txt"; then
+            echo "::error::Google SDK repository không công bố package $PLATFORM_PACKAGE."
+            echo "Các platform Android khả dụng:"
+            grep -E 'platforms;android-[0-9]+' "$RUNNER_TEMP/sdkmanager-list.txt" | head -n 40 || true
+            exit 1
+          fi
+
           PACKAGES=(
+            "$PLATFORM_PACKAGE"
             "platform-tools"
-            "platforms;android-36-ext1"
             "build-tools;36.0.0"
           )
           for attempt in 1 2 3; do
@@ -83,201 +277,64 @@ jobs:
               break
             fi
             if [[ "$attempt" -eq 3 ]]; then
-              echo "::error::Không cài được Android SDK packages sau 3 lần thử."
+              echo "::error::Cài Android SDK thất bại sau 3 lần thử."
               exit 1
             fi
-            echo "SDK download failed; retry $((attempt + 1))/3..."
+            echo "Tải SDK thất bại; thử lại lần $((attempt + 1))/3..."
             sleep 15
           done
 
-      - name: Find and safely extract ZIP
-        id: extract
-        env:
-          ZIP_FILE_INPUT: ${{ inputs.zip_file }}
-        run: |
-          python3 <<'PY'
-          import os
-          import shutil
-          import stat
-          import sys
-          import zipfile
-          from pathlib import Path, PurePosixPath
-
-          workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
-          requested = os.environ.get("ZIP_FILE_INPUT", "").strip()
-
-          if requested:
-              archive = (workspace / requested).resolve()
-              if workspace not in archive.parents and archive != workspace:
-                  raise SystemExit("ZIP_FILE phải nằm bên trong repository.")
-              if not archive.is_file() or archive.suffix.lower() != ".zip":
-                  raise SystemExit(f"Không tìm thấy file ZIP hợp lệ: {requested}")
-          else:
-              candidates = [
-                  p for p in workspace.rglob("*")
-                  if p.is_file()
-                  and p.suffix.lower() == ".zip"
-                  and ".git" not in p.parts
-                  and "_zip_source" not in p.parts
-                  and "project" not in p.parts
-              ]
-              if len(candidates) != 1:
-                  print("Cần đúng một file .zip nếu không nhập zip_file.")
-                  print("Các file ZIP tìm thấy:")
-                  for item in candidates:
-                      print(f" - {item.relative_to(workspace)}")
-                  raise SystemExit(1)
-              archive = candidates[0]
-
-          destination = workspace / "_zip_source"
-          if destination.exists():
-              shutil.rmtree(destination)
-          destination.mkdir(parents=True)
-
-          # Extract từng entry và chặn đường dẫn thoát khỏi thư mục đích (Zip Slip).
-          with zipfile.ZipFile(archive) as zf:
-              bad_member = zf.testzip()
-              if bad_member:
-                  raise SystemExit(f"ZIP bị hỏng tại entry: {bad_member}")
-              for info in zf.infolist():
-                  name = info.filename.replace("\\", "/")
-                  member = PurePosixPath(name)
-                  if member.is_absolute() or ".." in member.parts:
-                      raise SystemExit(f"Entry ZIP không an toàn: {name}")
-                  target = (destination / Path(*member.parts)).resolve()
-                  if destination.resolve() not in target.parents and target != destination.resolve():
-                      raise SystemExit(f"Entry ZIP vượt khỏi thư mục giải nén: {name}")
-                  if info.is_dir():
-                      target.mkdir(parents=True, exist_ok=True)
-                      continue
-                  # Không tạo symlink từ nội dung ZIP.
-                  if stat.S_ISLNK(info.external_attr >> 16):
-                      raise SystemExit(f"Không chấp nhận symlink trong ZIP: {name}")
-                  target.parent.mkdir(parents=True, exist_ok=True)
-                  with zf.open(info) as src, target.open("wb") as dst:
-                      shutil.copyfileobj(src, dst)
-
-          # Tìm thư mục dự án thực sự, kể cả khi ZIP có một thư mục bao ngoài.
-          roots = []
-          for current, dirs, files in os.walk(destination):
-              dirs[:] = [d for d in dirs if d not in {".git", ".gradle", "build", ".idea"}]
-              if "settings.gradle" in files or "settings.gradle.kts" in files:
-                  roots.append(Path(current))
-          if not roots:
-              raise SystemExit("Không tìm thấy settings.gradle hoặc settings.gradle.kts trong ZIP.")
-
-          project_root = min(roots, key=lambda p: (len(p.relative_to(destination).parts), len(str(p))))
-          project = workspace / "project"
-          if project.exists():
-              shutil.rmtree(project)
-          shutil.copytree(
-              project_root,
-              project,
-              dirs_exist_ok=True,
-              ignore=shutil.ignore_patterns(".git", ".gradle", "build", ".idea")
-          )
-
-          print(f"ZIP được chọn: {archive.relative_to(workspace)}")
-          print(f"Thư mục dự án: {project.relative_to(workspace)}")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              output.write(f"project_dir={project}\n")
-          PY
-
-      - name: Validate Android Gradle project
+      - name: Verify Java and Gradle wrapper
         working-directory: project
+        shell: bash
         run: |
           set -euo pipefail
-
-          if [[ ! -f settings.gradle && ! -f settings.gradle.kts ]]; then
-            echo "::error::Thiếu settings.gradle hoặc settings.gradle.kts"
-            exit 1
-          fi
-
-          if [[ ! -f build.gradle && ! -f build.gradle.kts ]]; then
-            echo "::error::Thiếu build.gradle hoặc build.gradle.kts ở thư mục gốc"
-            exit 1
-          fi
-
-          if [[ ! -f gradlew ]]; then
-            echo "::error::ZIP thiếu Gradle Wrapper (gradlew). Workflow không tự thay wrapper vì có thể làm sai phiên bản Gradle tương thích của dự án."
-            exit 1
-          fi
-
-          if [[ ! -f gradle/wrapper/gradle-wrapper.jar || ! -f gradle/wrapper/gradle-wrapper.properties ]]; then
-            echo "::error::Thiếu Gradle Wrapper JAR hoặc gradle-wrapper.properties"
-            exit 1
-          fi
-
-          if ! find . -type f \( -name 'build.gradle' -o -name 'build.gradle.kts' \) | grep -qE '^\./app/build\.gradle(\.kts)?$'; then
-            echo "::error::Không tìm thấy module Android mặc định tại app/"
-            exit 1
-          fi
-
-          if [[ ! -f app/src/main/AndroidManifest.xml ]]; then
-            echo "::error::Thiếu app/src/main/AndroidManifest.xml"
-            exit 1
-          fi
-
-          chmod +x ./gradlew
-          # Tăng timeout tải Gradle distribution để tránh lỗi mạng chập chờn trên runner.
-          if grep -q '^networkTimeout=' gradle/wrapper/gradle-wrapper.properties; then
-            sed -i 's/^networkTimeout=.*/networkTimeout=60000/' gradle/wrapper/gradle-wrapper.properties
-          fi
-          echo "Kiểm tra cấu trúc cơ bản thành công."
-          echo "Gradle wrapper:"
-          grep '^distributionUrl=' gradle/wrapper/gradle-wrapper.properties || true
-          echo "Android modules:"
-          find . -maxdepth 3 -type f \( -name 'build.gradle' -o -name 'build.gradle.kts' \) -print
-
-      - name: Check Gradle environment
-        working-directory: project
-        run: |
-          set -euo pipefail
+          java -version
           ./gradlew --version
 
-      - name: Run unit tests (optional)
-        if: ${{ inputs.run_tests == true }}
+      - name: Prepare AI Studio debug signing key
         working-directory: project
-        run: ./gradlew --no-daemon --stacktrace testDebugUnitTest
-
-      - name: Prepare debug signing key
-        working-directory: project
+        shell: bash
         run: |
           set -euo pipefail
-          # app/build.gradle.kts uses rootDir/debug.keystore for the debugConfig.
-          # AI Studio ZIP does not include this file, so generate a standard debug key.
-          if [[ ! -f debug.keystore ]]; then
-            keytool -genkeypair -v \\
-              -keystore debug.keystore \\
-              -storepass android \\
-              -alias androiddebugkey \\
-              -keypass android \\
-              -keyalg RSA \\
-              -keysize 2048 \\
-              -validity 10000 \\
-              -dname "CN=Android Debug,O=Android,C=US"
+          if grep -Rqs 'debug\.keystore' app/build.gradle app/build.gradle.kts 2>/dev/null; then
+            if [[ ! -f debug.keystore ]]; then
+              keytool -genkeypair -v \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
           fi
 
       - name: Build Debug APK
         working-directory: project
+        shell: bash
         run: |
-          set -euo pipefail
-          ./gradlew --no-daemon --stacktrace assembleDebug
+          set -o pipefail
+          ./gradlew --no-daemon --stacktrace --console=plain assembleDebug 2>&1 \
+            | tee "$RUNNER_TEMP/gradle-build.log"
 
       - name: Verify APK output
         working-directory: project
+        shell: bash
         run: |
           set -euo pipefail
           mapfile -t apks < <(find . -type f -path '*/build/outputs/apk/*' -name '*.apk' | sort)
           if [[ ${#apks[@]} -eq 0 ]]; then
-            echo "::error::Gradle kết thúc nhưng không tìm thấy APK."
+            echo "::error::Build kết thúc nhưng không tạo ra APK."
             exit 1
           fi
-          printf 'APK đã tạo:\n'
+          printf 'APK tạo thành công:\n'
           printf ' - %s\n' "${apks[@]}"
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v5
+      - name: Upload APK
+        if: success()
+        uses: actions/upload-artifact@v7
         with:
           name: android-debug-apk-${{ github.run_number }}
           path: project/**/build/outputs/apk/**/*.apk
@@ -286,10 +343,12 @@ jobs:
 
       - name: Upload build diagnostics
         if: failure()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: android-build-diagnostics-${{ github.run_number }}
           path: |
+            ${{ runner.temp }}/gradle-build.log
+            ${{ runner.temp }}/sdkmanager-list.txt
             project/**/build/reports/**
             project/**/build/outputs/logs/**
           if-no-files-found: ignore
